@@ -4357,12 +4357,15 @@ function loadLogs() {
     if (idbLogs && idbLogs.length > 0) {
       const activeIdb = idbLogs.filter(item => !deletedSet.has(item.date));
       const mergedWithIDB = mergeLogs(logs, activeIdb).filter(item => !deletedSet.has(item.date));
-      if (mergedWithIDB.length !== logs.length) {
+      if (mergedWithIDB.length !== logs.length || JSON.stringify(mergedWithIDB) !== JSON.stringify(logs)) {
         logs = mergedWithIDB;
-        localStorage.setItem('emma_health_logs', JSON.stringify(logs));
+        try { localStorage.setItem('emma_health_logs', JSON.stringify(logs)); } catch (e) {}
         persistLogsToIndexedDB(logs);
+        syncDataToServer(true);
         renderDashboardTrends();
         renderHistoryLogs();
+        if (typeof renderAceFlushHub === 'function') renderAceFlushHub(activeDateStr);
+        if (typeof renderFlushTrendsSection === 'function') renderFlushTrendsSection();
         if (typeof renderCalendarDaysList === 'function') renderCalendarDaysList();
         if (typeof renderRecentCheckInsStrip === 'function') renderRecentCheckInsStrip();
         if (typeof renderDailyFocusUI === 'function') renderDailyFocusUI(activeDateStr);
@@ -4410,8 +4413,35 @@ function saveLogs(immediate = false, skipServerSync = false) {
   }
 }
 
+const PENDING_SYNC_KEY = 'emma_pending_cloud_sync_v1';
+let syncRetryTimer = null;
+
+function markPendingCloudSync(isPending) {
+  try {
+    if (isPending) localStorage.setItem(PENDING_SYNC_KEY, new Date().toISOString());
+    else localStorage.removeItem(PENDING_SYNC_KEY);
+  } catch (e) {}
+}
+
+function hasPendingCloudSync() {
+  try { return !!localStorage.getItem(PENDING_SYNC_KEY); } catch (e) { return false; }
+}
+
+function scheduleCloudSyncRetry(attempt = 1) {
+  if (syncRetryTimer) clearTimeout(syncRetryTimer);
+  if (attempt > 3) return;
+  const delays = [4000, 12000, 30000];
+  const waitMs = delays[attempt - 1] || 30000;
+  syncRetryTimer = setTimeout(() => {
+    if (hasPendingCloudSync() && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+      syncDataToServer(true, attempt + 1);
+    }
+  }, waitMs);
+}
+
 function saveSingleCheckinToServer(entry) {
   if (!entry || !entry.date) return;
+  markPendingCloudSync(true);
   updateSyncIndicator('syncing');
   try {
     fetch('/api/save-checkin', {
@@ -4426,18 +4456,21 @@ function saveSingleCheckinToServer(entry) {
     })
     .then(data => {
       if (data && data.ok) {
+        markPendingCloudSync(false);
         updateSyncIndicator('synced', `Check-in for ${entry.date} permanently stored in cloud database`);
       } else {
         throw new Error(data?.error || 'Server rejected check-in');
       }
     })
     .catch(err => {
-      console.warn('Single check-in save fallback to full sync:', err);
-      syncDataToServer(true);
+      console.warn('Single check-in save fallback to full sync + retry:', err);
+      markPendingCloudSync(true);
+      syncDataToServer(true, 1);
     });
   } catch (e) {
     console.warn('Single check-in fetch error:', e);
-    syncDataToServer(true);
+    markPendingCloudSync(true);
+    syncDataToServer(true, 1);
   }
 }
 
@@ -4458,24 +4491,24 @@ function updateSyncIndicator(status, text) {
     if (syncDot) syncDot.className = 'w-2 h-2 rounded-full bg-emerald-500';
     if (syncStatusText) syncStatusText.textContent = 'Saved';
     if (modalSyncDot) modalSyncDot.className = 'w-3 h-3 rounded-full bg-emerald-500';
-    if (modalSyncStatus) modalSyncStatus.textContent = 'Cloud Database Connected';
+    if (modalSyncStatus) modalSyncStatus.textContent = window.emmaDbBackend === 'postgres' ? 'Permanent Cloud DB Connected' : 'Cloud Sync Active';
     if (modalSyncDetail) modalSyncDetail.textContent = text || `All ${logs.length} entries safely backed up to permanent database`;
   } else if (status === 'syncing') {
     if (syncDot) syncDot.className = 'w-2 h-2 rounded-full bg-amber-500 animate-pulse';
     if (syncStatusText) syncStatusText.textContent = 'Saving...';
     if (modalSyncDot) modalSyncDot.className = 'w-3 h-3 rounded-full bg-amber-500 animate-pulse';
-    if (modalSyncStatus) modalSyncStatus.textContent = 'Saving to Database...';
-    if (modalSyncDetail) modalSyncDetail.textContent = 'Persisting all entries safely to disk...';
+    if (modalSyncStatus) modalSyncStatus.textContent = 'Saving to Cloud Database...';
+    if (modalSyncDetail) modalSyncDetail.textContent = 'Persisting all entries safely to cloud...';
   } else if (status === 'offline') {
     if (syncDot) syncDot.className = 'w-2 h-2 rounded-full bg-sky-500';
     if (syncStatusText) syncStatusText.textContent = 'On Phone';
     if (modalSyncDot) modalSyncDot.className = 'w-3 h-3 rounded-full bg-sky-500';
-    if (modalSyncStatus) modalSyncStatus.textContent = 'Cached on Phone (Offline)';
-    if (modalSyncDetail) modalSyncDetail.textContent = 'Your entries are safe on your phone and will sync automatically when back online.';
+    if (modalSyncStatus) modalSyncStatus.textContent = 'Safe on Phone — Auto-Retrying Cloud Sync';
+    if (modalSyncDetail) modalSyncDetail.textContent = 'Saved on your phone; will auto-sync to the cloud the moment the server wakes or signal returns.';
   }
 }
 
-function syncDataToServer(immediate = false) {
+function syncDataToServer(immediate = false, retryAttempt = 1) {
   updateSyncIndicator('syncing');
   if (syncTimeout) clearTimeout(syncTimeout);
 
@@ -4491,8 +4524,7 @@ function syncDataToServer(immediate = false) {
       ouraToken: localStorage.getItem('emma_oura_token') || ''
     };
 
-    // NOTE: Do NOT pass keepalive: true here — browser keepalive rejects bodies > 64 KiB
-    // and full log sync payloads exceed 100 KB, which caused silent TypeError: Failed to fetch!
+    // NOTE: Never pass keepalive: true here — browser keepalive caps body at 64 KiB
     fetch('/api/sync-data', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -4505,15 +4537,20 @@ function syncDataToServer(immediate = false) {
     .then(data => {
       isSyncing = false;
       if (data && data.ok) {
-        updateSyncIndicator('synced', `All ${logs.length} entries safely secured in database`);
+        markPendingCloudSync(false);
+        updateSyncIndicator('synced', `All ${logs.length} entries safely secured in cloud database`);
       } else {
-        updateSyncIndicator('offline', 'Saved on phone');
+        markPendingCloudSync(true);
+        updateSyncIndicator('offline', 'Saved on phone — retrying');
+        scheduleCloudSyncRetry(retryAttempt);
       }
     })
     .catch(err => {
       isSyncing = false;
-      console.warn('Silent sync note (offline):', err);
-      updateSyncIndicator('offline', 'Saved on phone');
+      console.warn('Silent sync note (auto-retrying):', err);
+      markPendingCloudSync(true);
+      updateSyncIndicator('offline', 'Saved on phone — retrying');
+      scheduleCloudSyncRetry(retryAttempt);
     });
   };
 
@@ -4522,6 +4559,20 @@ function syncDataToServer(immediate = false) {
   } else {
     syncTimeout = setTimeout(doSync, 350);
   }
+}
+
+// Automatically flush pending cloud sync whenever phone reconnects or returns to foreground
+if (typeof window !== 'undefined') {
+  window.addEventListener('online', () => {
+    if (hasPendingCloudSync()) syncDataToServer(true, 1);
+  });
+}
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && hasPendingCloudSync()) {
+      syncDataToServer(true, 1);
+    }
+  });
 }
 
 function fetchServerDataOnLoad() {

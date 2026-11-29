@@ -92,8 +92,9 @@ def compute_cycle_info_for_date(date_str):
         "displayDate": display_date
     }
 
-# Remote persistent database support (e.g. Render PostgreSQL or external URL)
-DATABASE_URL = os.environ.get('DATABASE_URL')
+# Remote persistent database support (e.g. Neon, Supabase, or Render PostgreSQL)
+DATABASE_URL = (os.environ.get('DATABASE_URL') or '').strip()
+LAST_DB_ERROR = None
 psycopg2 = None
 if DATABASE_URL:
     try:
@@ -101,14 +102,23 @@ if DATABASE_URL:
         if DATABASE_URL.startswith("postgres://"):
             DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
         print("🔌 Remote PostgreSQL DATABASE_URL detected.")
-    except ImportError:
-        print("ℹ️ psycopg2 not installed; using local SQLite engine.")
+    except ImportError as ie:
+        LAST_DB_ERROR = f"psycopg2 not installed: {ie}"
+        print(f"⚠️ {LAST_DB_ERROR}; using local SQLite engine.")
 
 def get_db_connection():
+    global LAST_DB_ERROR
     if DATABASE_URL and psycopg2:
         try:
-            return psycopg2.connect(DATABASE_URL)
+            conn_kwargs = {"connect_timeout": 10}
+            is_local = ("localhost" in DATABASE_URL or "127.0.0.1" in DATABASE_URL)
+            if "sslmode=" not in DATABASE_URL and not is_local:
+                conn_kwargs["sslmode"] = "require"
+            conn = psycopg2.connect(DATABASE_URL, **conn_kwargs)
+            LAST_DB_ERROR = None
+            return conn
         except Exception as err:
+            LAST_DB_ERROR = str(err)
             print(f"⚠️ Postgres connection failed ({err}); falling back to local SQLite.")
     conn = sqlite3.connect(DB_FILE, timeout=10.0)
     conn.execute("PRAGMA journal_mode=WAL;")
@@ -305,10 +315,10 @@ def init_db():
                 CREATE TABLE IF NOT EXISTS checkins (
                     date VARCHAR(32) PRIMARY KEY,
                     cycle_day INTEGER,
-                    cycle_phase VARCHAR(64),
+                    cycle_phase TEXT,
                     bristol_stool INTEGER,
                     bloating_score INTEGER,
-                    motility_speed VARCHAR(64),
+                    motility_speed TEXT,
                     abdominal_pain INTEGER,
                     splenic_pressure INTEGER,
                     data_json TEXT,
@@ -325,6 +335,12 @@ def init_db():
                     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 );
             """)
+            # Safely widen legacy VARCHAR(64) columns so long ACE flush summaries never fail
+            try:
+                cur.execute("ALTER TABLE checkins ALTER COLUMN cycle_phase TYPE TEXT;")
+                cur.execute("ALTER TABLE checkins ALTER COLUMN motility_speed TYPE TEXT;")
+            except Exception:
+                conn.rollback()
         else:
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS checkins (
@@ -361,14 +377,21 @@ def init_db():
         cur.execute(f"DELETE FROM app_state WHERE key = 'oura_token' AND value LIKE {ph}", ("%_0XBPWQQ_157e994c-c580-41eb-a083-869f80917326%",))
         conn.commit()
 
-        # Unconditional synchronization: guarantee that any and all records from seed_data.json and emma_backup.json exist in DB
+        # Fast single-transaction seed check: only insert historical seed dates missing from DB
+        cur.execute("SELECT date FROM checkins")
+        existing_dates = {r[0] for r in cur.fetchall() if r and r[0]}
+
         for seed_file in [os.path.join(DIRECTORY, "seed_data.json"), os.path.join(DIRECTORY, "emma_backup.json")]:
             if os.path.isfile(seed_file):
                 try:
                     with open(seed_file, "r", encoding="utf-8") as f:
                         seed = json.load(f)
+                    inserted_count = 0
                     for item in seed.get("logs", []):
-                        save_single_checkin_to_db(item)
+                        if isinstance(item, dict) and item.get("date") and item["date"] not in existing_dates:
+                            _upsert_checkin_on_cursor(cur, ph, item)
+                            existing_dates.add(item["date"])
+                            inserted_count += 1
                     for k, v in seed.get("app_states", {}).items():
                         if k == 'oura_token':
                             clean_v = str(v).strip().strip('"').strip("'") if v else ""
@@ -391,25 +414,28 @@ def init_db():
                             cur.execute(f"""
                                 INSERT INTO app_state (key, value)
                                 VALUES ({ph}, {ph})
-                                ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                                ON CONFLICT(key) DO NOTHING
                             """, (k, v if isinstance(v, str) else json.dumps(v)))
                     conn.commit()
-                    print(f"📦 Harmonized initial records from {os.path.basename(seed_file)}")
+                    print(f"📦 Verified {'PostgreSQL' if is_pg else 'SQLite'} DB ({len(existing_dates)} total records, +{inserted_count} seeded from {os.path.basename(seed_file)})")
                     break
                 except Exception as s_err:
                     print(f"⚠️ Seeding notice: {s_err}")
 
-        # Replay any records from audit ledger file if present
-        if os.path.isfile(AUDIT_FILE):
+        # Replay any records from local audit ledger file if present (SQLite recovery)
+        if not is_pg and os.path.isfile(AUDIT_FILE):
             try:
                 with open(AUDIT_FILE, "r", encoding="utf-8") as f:
                     for line in f:
                         line = line.strip()
                         if line:
                             try:
-                                save_single_checkin_to_db(json.loads(line))
+                                rec = json.loads(line)
+                                if isinstance(rec, dict) and rec.get('date') and rec.get('action') not in ('ARCHIVE', 'RESTORE'):
+                                    _upsert_checkin_on_cursor(cur, ph, rec)
                             except Exception:
                                 pass
+                conn.commit()
             except Exception as a_err:
                 print(f"⚠️ Audit log replay notice: {a_err}")
 
@@ -659,13 +685,33 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
-        if self.path in ('/health', '/api/health'):
-            self._send_json(200, {
-                "status": "healthy",
-                "app": "Emma Health Tracker",
-                "version": "1.0.0",
-                "timestamp": datetime.datetime.now().isoformat()
-            })
+        if self.path in ('/health', '/api/health', '/api/storage-health'):
+            try:
+                conn = get_db_connection()
+                is_pg = hasattr(conn, 'status')
+                cur = conn.cursor()
+                cur.execute("SELECT COUNT(*), MAX(date) FROM checkins")
+                cnt, max_d = cur.fetchone()
+                conn.close()
+                self._send_json(200, {
+                    "status": "healthy",
+                    "app": "Emma Health Tracker",
+                    "version": "1.0.0",
+                    "dbBackend": "postgres" if is_pg else "sqlite",
+                    "persistentCloud": bool(is_pg),
+                    "totalLogs": int(cnt or 0),
+                    "latestDate": max_d,
+                    "dbError": LAST_DB_ERROR,
+                    "timestamp": datetime.datetime.now().isoformat()
+                })
+            except Exception as h_err:
+                self._send_json(200, {
+                    "status": "degraded",
+                    "dbBackend": "sqlite",
+                    "persistentCloud": False,
+                    "dbError": str(h_err),
+                    "timestamp": datetime.datetime.now().isoformat()
+                })
         elif self.path == '/api/get-gemini-status':
             self.handle_get_status()
         elif self.path == '/api/load-data':
@@ -899,6 +945,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self._send_json(200, {
                 "ok": True,
                 "dbBackend": "postgres" if is_pg else "sqlite",
+                "persistentCloud": bool(is_pg),
+                "dbError": LAST_DB_ERROR,
                 "logs": logs,
                 "chronoTrial": app_states.get('chrono_trial'),
                 "specialistTracking": app_states.get('specialist_tracking'),
